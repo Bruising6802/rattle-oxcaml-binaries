@@ -236,7 +236,7 @@ jobs:
     steps: *merge
 
   rattle-stage0:
-    if: inputs.target != 'oxcaml'
+    if: inputs.target != 'oxcaml' && inputs.target != 'oxcaml-dev'
     runs-on: ubuntu-24.04
     steps:
       - &source
@@ -303,7 +303,8 @@ jobs:
           if [[ -f ../work.tar.zst ]]; then tar -xf ../work.tar.zst; rm ../work.tar.zst; fi
           # Same absolute WORK and cache on every runner. evaluate reuses completed
           # Syntax, Crate and Mir files. assemble.sh deletes Survey/Entries/Piece/Count,
-          # so end a frontend slot when statics appears and give assembly a fresh clock.
+          # so wait until SurveyRuntime exists (guaranteeing statics is fully written)
+          # before ending a frontend slot and giving assembly a fresh clock.
           work=build/stage1/bootstrap.work
           limit=315m
           if [[ -e $work/statics || $GITHUB_JOB == rattle-stage1c ]]; then limit=340m; fi
@@ -311,7 +312,7 @@ jobs:
           pid=$!
           if [[ $limit == 315m ]]; then
             while kill -0 "$pid" 2>/dev/null; do
-              if [[ -f $work/statics ]]; then kill -TERM "$pid" || true; break; fi
+              if [[ -f $work/SurveyRuntime ]]; then kill -TERM "$pid" || true; break; fi
               sleep 5
             done
           fi
@@ -321,7 +322,7 @@ jobs:
             echo complete=true >> "$GITHUB_OUTPUT"
             tar --zstd -cf ../work.tar.zst build/stage1/bootstrap
           else
-            [[ $rc == 124 || ( $rc == 143 && -f $work/statics ) ]] || exit 1
+            [[ $rc == 124 || ( $rc == 143 && -f $work/SurveyRuntime ) ]] || exit 1
             [[ $GITHUB_JOB != rattle-stage1c ]] || exit 1
             find build/stage1 -type f \( -name '*.out' -o -name '*.new' \) -delete
             # The cache is disposable if compression would exceed our 8 GiB budget.
@@ -397,7 +398,7 @@ jobs:
         run: |
           name=$REGISTRY/rattle
           tag=${RATTLE_SHA:0:12}
-          docker buildx build --build-arg BASE --push --metadata-file meta.json \
+          docker buildx build --build-arg BASE --provenance=false --push --metadata-file meta.json \
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             -t "$name:$tag" -t "$name:latest" -f - rattle/build/bin <<'DOCKER'
           ARG BASE
