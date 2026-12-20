@@ -1,12 +1,25 @@
 # Rattle and OxCaml binaries
 
-This README and [one workflow](.github/workflows/build.yml) are the entire repository. Workflow pushes to main build all targets on native GitHub-hosted Ubuntu 24.04 runners. [Run manually](https://github.com/Bruising6802/rattle-oxcaml-binaries/actions/workflows/build.yml) for a single target. Selecting `oxcaml-dev` rebuilds its base first.
+This README and [one workflow](.github/workflows/build.yml) are the entire repository. Push a `v*` tag for a clean build on native GitHub-hosted Ubuntu 24.04 runners. Main pushes are idle. [Run manually](https://github.com/Bruising6802/rattle-oxcaml-binaries/actions/workflows/build.yml) for a single target. Selecting `oxcaml-dev` reuses the published versioned compiler image by digest.
 
 | Target | Linux | Source and checks |
 |---|---|---|
 | rattle | x86_64 | [Rattle and AnTT](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56). Unmodified bootstrap scripts resume Stage 1 across jobs. Stages 4 and 5 must match byte for byte. |
 | oxcaml | amd64, arm64 | [5.4.0-ox9](https://github.com/oxcaml/oxcaml/tree/c4aac9393f6763c9697206a972e112eb89bcc244) via [pinned opam overlay](https://github.com/oxcaml/opam-repository/tree/5ff118a6d20fc726ca45ec51f8b2d72428c096dd). Compiles and runs native code. |
-| oxcaml-dev | amd64, arm64 | Same run’s compiler image by digest, plus base, core, core_unix, parallel, async, ppx_jane, dune, ocamlfind, ocamlformat, merlin, ocaml-lsp-server and utop. Tests a Dune executable using Base. |
+| oxcaml-dev | amd64, arm64 | OxCaml image by digest, plus base, core, core_unix, parallel, async, ppx_jane, dune, ocamlfind, ocamlformat, merlin, ocaml-lsp-server and utop. Tests a Dune executable using Base. |
+
+## Resume after a fix
+
+Push the fix to main, then run from this checkout. For example, reuse Stage 0 from a trusted run with the same Rattle SHA, or rebuild only the development layer.
+
+```bash
+gh workflow run build.yml --ref main -f target=rattle -f resume_run_id=50628377075 -f start_from=rattle-stage1a
+gh workflow run build.yml --ref main -f target=oxcaml-dev
+```
+
+Use a recent run ID from `gh run list`. Checkpoints expire after seven days. With a run ID, `auto` chooses the furthest available checkpoint. To retry a specific job, choose `rattle-stage1a` (seed), `rattle-stage1b` (1a), `rattle-stage1c` (1b), or `rattle-stages-2-to-5` (rattle-stage1-done). The resume job copies the seed forward. For another retry, use the run that produced the needed checkpoint.
+
+For a single-run SLSA chain, push a `v*` tag or dispatch `all` with an empty run ID and `auto`. For resumed builds, audit the earlier run’s inputs and logs alongside the publishing run’s attestation.
 
 ## Download and verify
 

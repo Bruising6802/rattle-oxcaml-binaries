@@ -1,8 +1,8 @@
 name: Build
 on:
+  # Tags and clean all dispatches build the full SLSA chain in one run.
   push:
-    branches: [main]
-    paths: [.github/workflows/build.yml]
+    tags: ['v*']
   workflow_dispatch:
     inputs:
       target:
@@ -10,6 +10,15 @@ on:
         options: [all, oxcaml, oxcaml-dev, rattle]
         default: all
         required: true
+      resume_run_id:
+        description: Prior run containing Rattle checkpoints
+        type: string
+        default: ''
+      start_from:
+        description: First Rattle job to run (auto selects the latest usable checkpoint)
+        type: choice
+        options: [auto, rattle-stage1a, rattle-stage1b, rattle-stage1c, rattle-stages-2-to-5]
+        default: auto
 
 concurrency:
   group: build-${{ inputs.target || 'all' }}
@@ -46,7 +55,7 @@ env:
 # Verify each uses line with gh api repos/OWNER/ACTION/commits/VERSION --jq .sha
 jobs:
   oxcaml:
-    if: inputs.target != 'rattle'
+    if: inputs.target != 'rattle' && inputs.target != 'oxcaml-dev'
     permissions:
       packages: write
     strategy: &native
@@ -186,9 +195,26 @@ jobs:
             gh release create "$RELEASE" --target "$GITHUB_SHA" --notes "$NOTES" ./*.tar.zst SHA256SUMS
           fi
 
+  # Resolve once so both native jobs use the same index even if a tag moves.
+  oxcaml-existing:
+    if: inputs.target == 'oxcaml-dev'
+    runs-on: ubuntu-24.04
+    permissions:
+      packages: read
+    outputs:
+      digest: ${{ steps.base.outputs.digest }}
+    steps:
+      - *login
+      - id: base
+        run: |
+          ref=$REGISTRY/oxcaml:${SWITCH/+/-}-${OX_SHA:0:12}
+          digest=$(docker buildx imagetools inspect "$ref" --format '{{.Manifest.Digest}}')
+          [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
   oxcaml-dev:
-    needs: oxcaml-merge
-    if: inputs.target != 'oxcaml'
+    needs: [oxcaml-merge, oxcaml-existing]
+    if: ${{ !cancelled() && (needs.oxcaml-existing.result == 'success' || (inputs.target != 'oxcaml' && needs.oxcaml-merge.result == 'success')) }}
     permissions:
       packages: write
     strategy: *native
@@ -196,11 +222,11 @@ jobs:
     env:
       TOOL: oxcaml-dev
       ARCH: ${{ matrix.arch }}
-      BASE_DIGEST: ${{ needs.oxcaml-merge.outputs.digest }}
+      BASE_DIGEST: ${{ needs.oxcaml-merge.outputs.digest || needs.oxcaml-existing.outputs.digest }}
     steps:
       - *free
       - *login
-      - name: Extend this run's attested compiler index with libraries and editor tools
+      - name: Extend the pinned compiler index with libraries and editor tools
         run: |
           docker buildx create --use --driver docker-container
           docker buildx build --build-arg "PARENT=$REGISTRY/oxcaml@$BASE_DIGEST" --build-arg SWITCH \
@@ -229,6 +255,7 @@ jobs:
 
   oxcaml-dev-merge:
     needs: oxcaml-dev
+    if: ${{ !cancelled() && needs.oxcaml-dev.result == 'success' }}
     runs-on: ubuntu-24.04
     permissions: *publish
     env:
@@ -236,7 +263,7 @@ jobs:
     steps: *merge
 
   rattle-stage0:
-    if: inputs.target != 'oxcaml' && inputs.target != 'oxcaml-dev'
+    if: inputs.target != 'oxcaml' && inputs.target != 'oxcaml-dev' && !inputs.resume_run_id && (!inputs.start_from || inputs.start_from == 'auto')
     runs-on: ubuntu-24.04
     steps:
       - &source
@@ -273,15 +300,62 @@ jobs:
           bootstrap/mounts/generate.sh
           # Carry generated inputs and executables only, excluding Rust object files.
           tar --zstd -cf ../seed.tar.zst build/{bin,cargo/release/antt,compiler,call-table,mounts,x86-model}
-      - uses: *upload
+      - &save-seed
+        uses: *upload
         with:
           name: seed
           path: seed.tar.zst
           compression-level: 0
-          retention-days: 2
+          retention-days: 7
+
+  # gh workflow run build.yml -f target=rattle -f resume_run_id=RUN -f start_from=rattle-stage1b
+  # Only manual resumes read another run. Reject unrelated workflows, PRs and
+  # mismatched upstream pins before a later job executes the downloaded binaries.
+  rattle-resume:
+    if: inputs.target != 'oxcaml' && inputs.target != 'oxcaml-dev' && (inputs.resume_run_id || (inputs.start_from && inputs.start_from != 'auto'))
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      start: ${{ steps.pick.outputs.start }}
+    steps:
+      - id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ inputs.resume_run_id }}
+          START: ${{ inputs.start_from }}
+        run: |
+          [[ $RUN =~ ^[0-9]+$ ]] || { echo 'Provide resume_run_id'; exit 1; }
+          api="repos/$GITHUB_REPOSITORY/actions/runs/$RUN"
+          sha=$(gh api "$api" | jq -er --arg repo "$GITHUB_REPOSITORY" '
+            select(.path == ".github/workflows/build.yml" and .head_repository.full_name == $repo
+              and (.event == "push" or .event == "workflow_dispatch")) | .head_sha')
+          gh api "repos/$GITHUB_REPOSITORY/contents/.github/workflows/build.yml?ref=$sha" \
+            -H 'Accept: application/vnd.github.raw+json' | grep -Fx "  RATTLE_SHA: $RATTLE_SHA"
+          names=$(gh api "$api/artifacts" --paginate --jq '.artifacts[] | select(.expired == false) | .name')
+          has() { grep -Fxq "$1" <<< "$names"; }
+          has seed || { echo 'Seed missing or expired'; exit 1; }
+          if [[ $START == auto ]]; then
+            if has rattle-stage1-done; then START=rattle-stages-2-to-5
+            elif has rattle-stage1b; then START=rattle-stage1c
+            elif has rattle-stage1a; then START=rattle-stage1b
+            else START=rattle-stage1a; fi
+          fi
+          echo "start=$START" >> "$GITHUB_OUTPUT"
+      # Copy the small seed forward so another resume can use this run alone.
+      - uses: *download
+        with:
+          name: seed
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.resume_run_id }}
+      - *save-seed
 
   rattle-stage1a:
-    needs: rattle-stage0
+    needs: [rattle-stage0, rattle-resume]
+    if: ${{ !cancelled() && (needs.rattle-stage0.result == 'success' || (needs.rattle-resume.result == 'success' && needs.rattle-resume.outputs.start == 'rattle-stage1a')) }}
+    permissions: &read-artifacts
+      actions: read
     runs-on: ubuntu-24.04
     outputs: &checkpoint
       complete: ${{ steps.bootstrap.outputs.complete }}
@@ -291,9 +365,13 @@ jobs:
         uses: *download
         with:
           name: seed
+      # Only the first resumed slot needs a previous run's work. After that
+      # v8 defaults to the current run when github-token is empty.
       - if: github.job != 'rattle-stage1a'
         uses: *download
         with:
+          github-token: ${{ needs.rattle-resume.outputs.start == github.job && github.token || '' }}
+          run-id: ${{ needs.rattle-resume.outputs.start == github.job && inputs.resume_run_id || github.run_id }}
           name: ${{ github.job == 'rattle-stage1b' && 'rattle-stage1a' || 'rattle-stage1b' }}
       - id: bootstrap
         working-directory: rattle
@@ -336,37 +414,52 @@ jobs:
           (( $(stat -c%s ../work.tar.zst) < 8*1024**3 ))
       - uses: *upload
         with:
-          name: ${{ github.job }}
+          name: ${{ steps.bootstrap.outputs.complete == 'true' && 'rattle-stage1-done' || github.job }}
           path: work.tar.zst
           compression-level: 0
-          retention-days: 2
+          retention-days: 7
 
   rattle-stage1b:
-    needs: rattle-stage1a
-    if: needs.rattle-stage1a.outputs.complete != 'true'
+    needs: [rattle-stage1a, rattle-resume]
+    if: >-
+      ${{ !cancelled() && ((needs.rattle-stage1a.result == 'success' && needs.rattle-stage1a.outputs.complete != 'true') ||
+          (needs.rattle-resume.result == 'success' && needs.rattle-resume.outputs.start == 'rattle-stage1b')) }}
+    permissions: *read-artifacts
     runs-on: ubuntu-24.04
     outputs: *checkpoint
     steps: *resume
 
   rattle-stage1c:
-    needs: rattle-stage1b
-    if: needs.rattle-stage1b.outputs.complete != 'true'
+    needs: [rattle-stage1b, rattle-resume]
+    if: >-
+      ${{ !cancelled() && ((needs.rattle-stage1b.result == 'success' && needs.rattle-stage1b.outputs.complete != 'true') ||
+          (needs.rattle-resume.result == 'success' && needs.rattle-resume.outputs.start == 'rattle-stage1c')) }}
+    permissions: *read-artifacts
     runs-on: ubuntu-24.04
     outputs: *checkpoint
     steps: *resume
 
   rattle-stages-2-to-5:
-    needs: [rattle-stage1a, rattle-stage1b, rattle-stage1c]
-    if: ${{ !cancelled() && contains(needs.*.outputs.complete, 'true') }}
+    needs: [rattle-resume, rattle-stage1a, rattle-stage1b, rattle-stage1c]
+    if: >-
+      ${{ !cancelled() && !contains(needs.*.result, 'failure') && (contains(needs.*.outputs.complete, 'true') ||
+          (needs.rattle-resume.result == 'success' && needs.rattle-resume.outputs.start == 'rattle-stages-2-to-5')) }}
     runs-on: ubuntu-24.04
-    permissions: *publish
+    permissions:
+      actions: read
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
     steps:
       - *source
       - *rust
       - *seed
       - uses: *download
         with:
-          name: ${{ needs.rattle-stage1a.outputs.complete == 'true' && 'rattle-stage1a' || needs.rattle-stage1b.outputs.complete == 'true' && 'rattle-stage1b' || 'rattle-stage1c' }}
+          name: rattle-stage1-done
+          github-token: ${{ needs.rattle-resume.outputs.start == github.job && github.token || '' }}
+          run-id: ${{ needs.rattle-resume.outputs.start == github.job && inputs.resume_run_id || github.run_id }}
       - name: Reproduce bootstrap.sh stages 2–5 and require a fixed point
         working-directory: rattle
         shell: bash
