@@ -225,6 +225,15 @@ jobs:
       BASE_DIGEST: ${{ needs.oxcaml-merge.outputs.digest || needs.oxcaml-existing.outputs.digest }}
     steps:
       - *free
+      # Flambda 2 at -O3 can exhaust 16 GiB while compiling ox. Reserve
+      # swap for peak RSS and keep the remaining free disk for Docker layers.
+      - name: Add 8 GiB of swap
+        run: |
+          sudo fallocate -l 8G /oxcaml-dev.swap
+          sudo chmod 600 /oxcaml-dev.swap
+          sudo mkswap /oxcaml-dev.swap
+          sudo swapon /oxcaml-dev.swap
+          swapon --show
       - *login
       - name: Extend the pinned compiler index with libraries and editor tools
         run: |
@@ -236,14 +245,13 @@ jobs:
           ARG PARENT
           FROM ${PARENT}
           ARG SWITCH
-          # Reuse the pinned ox and default indexes. System headers are already in
-          # the base. Fall back to the faster solver if the optimizing solver stalls.
-          # Clean in the same layer, retaining .cmt/.cmti for Merlin and the LSP.
-          RUN set -eu; export OPAMJOBS=4 OPAMROOTISOK=1; \
-              add() { opam install --yes --no-depexts --switch "$SWITCH" "$@" || \
-                opam install --yes --no-depexts --switch "$SWITCH" --solver=builtin-0install "$@"; }; \
-              add base core core_unix parallel async ppx_jane; \
-              add dune ocamlfind ocamlformat merlin ocaml-lsp-server utop; \
+          # Solve once against the inherited indexes. A failed compile must
+          # stop the build before any solver retry can downgrade dependencies.
+          # Keep .cmt/.cmti for Merlin and the LSP when cleaning this layer.
+          RUN set -eu; export OPAMJOBS=2 OPAMROOTISOK=1; \
+              opam install --yes --no-depexts --switch "$SWITCH" \
+                base core core_unix parallel async ppx_jane \
+                dune ocamlfind ocamlformat merlin ocaml-lsp-server utop; \
               cd "$OPAM_SWITCH_PREFIX"; rm -rf .opam-switch/build .opam-switch/sources doc man ../log ../download-cache
           RUN dune --version && ocamlformat --version && ocamlmerlin -version && ocamllsp --version && utop -version && \
               mkdir /tmp/test && cd /tmp/test && echo '(lang dune 3.0)' > dune-project && \
