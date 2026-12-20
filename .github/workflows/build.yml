@@ -300,6 +300,8 @@ jobs:
         shell: bash
         run: |
           tar -xf ../seed.tar.zst
+          # The seed omits Stage 1. compile_with_antt writes bootstrap.crates first.
+          mkdir -p build/stage1
           if [[ -f ../work.tar.zst ]]; then tar -xf ../work.tar.zst; rm ../work.tar.zst; fi
           # Same absolute WORK and cache on every runner. evaluate reuses completed
           # Syntax, Crate and Mir files. assemble.sh deletes Survey/Entries/Piece/Count,
