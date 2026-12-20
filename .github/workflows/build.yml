@@ -17,7 +17,7 @@ on:
       start_from:
         description: First Rattle job to run (auto selects the latest usable checkpoint)
         type: choice
-        options: [auto, rattle-stage1a, rattle-stage1b, rattle-stage1c, rattle-stages-2-to-5]
+        options: [auto, rattle-stage1a, rattle-stage1b, rattle-stage1c, rattle-stages-2-to-5, rattle-publish]
         default: auto
 
 concurrency:
@@ -129,8 +129,11 @@ jobs:
           digest=$(jq -er '."containerimage.digest"' meta.json)
           echo "$digest" > "out/$ARCH.digest"
           # Export exactly the filesystem just tested, preserving absolute switch paths.
+          # Stream parts below GitHub's 2 GiB asset limit without a second disk copy.
+          archive="out/$TOOL-${SWITCH/+/-}-${OX_SHA:0:12}-linux-$ARCH.tar.zst"
           docker run --rm "$REGISTRY/$TOOL@$digest" tar -C / -cf - opt/opam usr/local/bin/opam etc/profile.d/00-opam.sh |
-            zstd -T0 > "out/$TOOL-${SWITCH/+/-}-${OX_SHA:0:12}-linux-$ARCH.tar.zst"
+            zstd -T0 -9 | split -b 1900M -d - "$archive.part"
+          if [[ ! -e $archive.part01 ]]; then mv "$archive.part00" "$archive"; fi
         shell: bash
       - &archive
         uses: &upload actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -172,7 +175,7 @@ jobs:
       - &binary
         uses: &attest actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: '*.tar.zst'
+          subject-path: '*.tar.zst*'
           create-storage-record: false
       - &oci
         uses: *attest
@@ -187,12 +190,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          sha256sum ./*.tar.zst > SHA256SUMS
+          # The token can be denied when tagging an older commit after workflow
+          # changes on main. Tag the branch tip, and link the actual build separately.
+          NOTES="$NOTES. Published by $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID at $GITHUB_SHA."
+          sha256sum ./*.tar.zst* > SHA256SUMS
           if gh release view "$RELEASE" >/dev/null 2>&1; then
-            gh release upload "$RELEASE" ./*.tar.zst SHA256SUMS --clobber
+            gh release upload "$RELEASE" ./*.tar.zst* SHA256SUMS --clobber
             gh release edit "$RELEASE" --notes "$NOTES"
           else
-            gh release create "$RELEASE" --target "$GITHUB_SHA" --notes "$NOTES" ./*.tar.zst SHA256SUMS
+            gh release create "$RELEASE" --target main --notes "$NOTES" ./*.tar.zst* SHA256SUMS
           fi
 
   # Resolve once so both native jobs use the same index even if a tag moves.
@@ -252,12 +258,23 @@ jobs:
               opam install --yes --no-depexts --switch "$SWITCH" \
                 base core core_unix parallel async ppx_jane \
                 dune ocamlfind ocamlformat merlin ocaml-lsp-server utop; \
-              cd "$OPAM_SWITCH_PREFIX"; rm -rf .opam-switch/build .opam-switch/sources doc man ../log ../download-cache
+              cd "$OPAM_SWITCH_PREFIX"; rm -rf .opam-switch/build .opam-switch/sources doc man ../log ../download-cache; \
+              find lib -type f -name ppx.exe -delete; \
+              find bin lib -type f \( -perm /111 -o -name '*.so' \) -exec sh -c 'for f do \
+                if [ "$(head -c4 "$f" | od -An -tx1 | tr -d " ")" = 7f454c46 ] && ! tail -c16 "$f" | grep -q Caml1999X; then strip --strip-unneeded "$f" || exit 1; fi; done' sh {} +
+          # Dune links its own PPX driver. Test that path after removing standalone
+          # drivers and stripping only ELF files without a Caml1999X trailer.
           RUN dune --version && ocamlformat --version && ocamlmerlin -version && ocamllsp --version && utop -version && \
               mkdir /tmp/test && cd /tmp/test && echo '(lang dune 3.0)' > dune-project && \
-              echo '(executable (name smoke) (libraries base))' > dune && \
+              echo '(executable (name smoke) (libraries base) (preprocess (pps ppx_jane)))' > dune && \
               echo 'let () = assert (Base.Int.equal 42 (40 + 2))' > smoke.ml && dune exec ./smoke.exe && rm -rf /tmp/test
           DOCKER
+      - name: Reclaim builder layers and swap before pulling the tested image
+        run: |
+          docker buildx rm -f
+          sudo swapoff /oxcaml-dev.swap
+          sudo rm -f /oxcaml-dev.swap
+          df -h /
       - *export
       - *archive
 
@@ -308,9 +325,8 @@ jobs:
           bootstrap/mounts/generate.sh
           # Carry generated inputs and executables only, excluding Rust object files.
           tar --zstd -cf ../seed.tar.zst build/{bin,cargo/release/antt,compiler,call-table,mounts,x86-model}
-      - &save-seed
-        uses: *upload
-        with:
+      - uses: *upload
+        with: &seed-options
           name: seed
           path: seed.tar.zst
           compression-level: 0
@@ -343,21 +359,24 @@ jobs:
             -H 'Accept: application/vnd.github.raw+json' | grep -Fx "  RATTLE_SHA: $RATTLE_SHA"
           names=$(gh api "$api/artifacts" --paginate --jq '.artifacts[] | select(.expired == false) | .name')
           has() { grep -Fxq "$1" <<< "$names"; }
-          has seed || { echo 'Seed missing or expired'; exit 1; }
           if [[ $START == auto ]]; then
-            if has rattle-stage1-done; then START=rattle-stages-2-to-5
+            if has rattle_x86_64; then START=rattle-publish
+            elif has rattle-stage1-done; then START=rattle-stages-2-to-5
             elif has rattle-stage1b; then START=rattle-stage1c
             elif has rattle-stage1a; then START=rattle-stage1b
             else START=rattle-stage1a; fi
           fi
           echo "start=$START" >> "$GITHUB_OUTPUT"
       # Copy the small seed forward so another resume can use this run alone.
-      - uses: *download
+      - if: steps.pick.outputs.start != 'rattle-publish'
+        uses: *download
         with:
           name: seed
           github-token: ${{ github.token }}
           run-id: ${{ inputs.resume_run_id }}
-      - *save-seed
+      - if: steps.pick.outputs.start != 'rattle-publish'
+        uses: *upload
+        with: *seed-options
 
   rattle-stage1a:
     needs: [rattle-stage0, rattle-resume]
@@ -455,10 +474,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       actions: read
-      contents: write
       packages: write
-      id-token: write
-      attestations: write
     steps:
       - *source
       - *rust
@@ -475,6 +491,7 @@ jobs:
           set -u
           tar -xf ../seed.tar.zst
           tar -xf ../work.tar.zst
+          rm -f ../seed.tar.zst ../work.tar.zst
           # Upstream build_image runs Cargo offline on this fresh runner.
           env -C ../antt cargo fetch --locked
           source bootstrap/steps.sh
@@ -510,11 +527,46 @@ jobs:
           RUN rattle --help
           CMD ["rattle", "--help"]
           DOCKER
-          echo "name=$name" >> "$GITHUB_OUTPUT"
-          echo "digest=$(jq -er '."containerimage.digest"' meta.json)" >> "$GITHUB_OUTPUT"
-          echo "RELEASE=rattle-$tag" >> "$GITHUB_ENV"
-          echo "NOTES=Stages 4 and 5 identical. ${RATTLE%.git}/tree/$RATTLE_SHA" >> "$GITHUB_ENV"
+          mkdir out
+          mv rattle-linux-x86_64-*.tar.zst out/
+          jq -er '."containerimage.digest"' meta.json > out/amd64.digest
+      - uses: *upload
+        with:
+          name: rattle_x86_64
+          path: out/
+          compression-level: 0
+          retention-days: 7
+
+  # Publish in a fresh workspace. No checkout, seed or bootstrap checkpoint
+  # can enter the release or its attestation. A retry needs just the final artifact.
+  rattle-publish:
+    needs: [rattle-resume, rattle-stages-2-to-5]
+    if: >-
+      ${{ !cancelled() && (needs.rattle-stages-2-to-5.result == 'success' ||
+          (needs.rattle-resume.result == 'success' && needs.rattle-resume.outputs.start == 'rattle-publish')) }}
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - *login
+      - uses: *download
+        with:
+          name: rattle_x86_64
+          github-token: ${{ needs.rattle-resume.outputs.start == github.job && github.token || '' }}
+          run-id: ${{ needs.rattle-resume.outputs.start == github.job && inputs.resume_run_id || github.run_id }}
+      - id: image
+        env:
+          BUILD_RUN: ${{ needs.rattle-resume.outputs.start == github.job && inputs.resume_run_id || github.run_id }}
+        run: |
+          test -s "rattle-linux-x86_64-${RATTLE_SHA:0:12}.tar.zst"
+          echo "name=$REGISTRY/rattle" >> "$GITHUB_OUTPUT"
+          echo "digest=$(cat amd64.digest)" >> "$GITHUB_OUTPUT"
+          echo "RELEASE=rattle-${RATTLE_SHA:0:12}" >> "$GITHUB_ENV"
+          echo "NOTES=Stages 4 and 5 identical. ${RATTLE%.git}/tree/$RATTLE_SHA built in $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN" >> "$GITHUB_ENV"
       - *binary
       - *oci
       - *release
-
